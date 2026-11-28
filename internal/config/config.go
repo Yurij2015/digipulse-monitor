@@ -14,6 +14,12 @@ type Config struct {
 	Redis        RedisConfig
 	Connectivity ConnectivityConfig
 	Retry        RetryConfig
+	Worker       WorkerConfig
+}
+
+// WorkerConfig controls concurrency and summary logging for check execution.
+type WorkerConfig struct {
+	MaxConcurrency int
 }
 
 // RetryConfig controls re-check behaviour when a monitor task returns "down".
@@ -91,6 +97,9 @@ func Load() *Config {
 		Retry: RetryConfig{
 			MaxRetries: getEnvAsInt("RETRY_MAX", 2),
 			RetryDelay: time.Duration(getEnvAsInt("RETRY_DELAY_SEC", 5)) * time.Second,
+		},
+		Worker: WorkerConfig{
+			MaxConcurrency: max(getEnvAsInt("MONITOR_MAX_CONCURRENCY", 100), 1),
 		},
 	}
 }

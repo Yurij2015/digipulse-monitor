@@ -52,15 +52,27 @@ type CheckResult struct {
 	ExecutedAt      time.Time              `json:"executed_at"`
 }
 
+type workerMetrics struct {
+	processed atomic.Int64
+	up        atomic.Int64
+	slow      atomic.Int64
+	down      atomic.Int64
+	skipped   atomic.Int64
+	errors    atomic.Int64
+}
+
 type Worker struct {
 	cfg            *config.Config
 	redis          *redis.Client
 	geo            *service.GeoIPService
 	ssl            *service.SSLService
 	pingRunner     PingRunner
+	httpClientOnce sync.Once
+	sharedHTTP     *http.Client
 	lastExecuted   map[uint]time.Time
 	lastExecMu     sync.Mutex
 	internetOnline atomic.Bool
+	metrics        workerMetrics
 }
 
 func NewWorker(cfg *config.Config) *Worker {
@@ -82,14 +94,66 @@ func NewWorker(cfg *config.Config) *Worker {
 	return w
 }
 
+func (w *Worker) httpClient() *http.Client {
+	w.httpClientOnce.Do(func() {
+		w.sharedHTTP = &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               http.ProxyFromEnvironment,
+				MaxIdleConns:        200,
+				MaxIdleConnsPerHost: 10,
+				IdleConnTimeout:     30 * time.Second,
+				TLSHandshakeTimeout: 5 * time.Second,
+			},
+		}
+	})
+	return w.sharedHTTP
+}
+
+func (w *Worker) maxConcurrency() int {
+	if w.cfg != nil && w.cfg.Worker.MaxConcurrency > 0 {
+		return w.cfg.Worker.MaxConcurrency
+	}
+	return 100
+}
+
+func (w *Worker) logPeriodicSummary(ctx context.Context) {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			processed := w.metrics.processed.Swap(0)
+			up := w.metrics.up.Swap(0)
+			slow := w.metrics.slow.Swap(0)
+			down := w.metrics.down.Swap(0)
+			skipped := w.metrics.skipped.Swap(0)
+			errs := w.metrics.errors.Swap(0)
+
+			if processed == 0 && skipped == 0 && errs == 0 {
+				continue
+			}
+
+			log.Printf("Monitor summary (60s): processed=%d up=%d slow=%d down=%d skipped=%d errors=%d",
+				processed, up, slow, down, skipped, errs)
+		}
+	}
+}
+
 func (w *Worker) Start(ctx context.Context) {
-	log.Printf("Starting Redis worker (Queue mode) on key: %s", w.cfg.Redis.ChannelName)
+	concurrency := w.maxConcurrency()
+	log.Printf("Starting Redis worker (Queue mode, max_concurrency=%d) on key: %s", concurrency, w.cfg.Redis.ChannelName)
 	log.Printf("Heartbeat Redis key: %s", w.cfg.Redis.HeartbeatKey)
 	if w.cfg.Connectivity.InternetCheckEnabled {
 		log.Printf("Outbound internet check enabled (probe: %s, interval: %v)",
 			w.cfg.Connectivity.InternetProbeURL, w.cfg.Connectivity.ProbeInterval)
 		go w.runInternetProber(ctx)
 	}
+
+	go w.logPeriodicSummary(ctx)
 
 	// Start a dedicated heartbeat goroutine so it never blocks on BRPop
 	go func() {
@@ -105,6 +169,23 @@ func (w *Worker) Start(ctx context.Context) {
 				w.sendHeartbeat(ctx)
 			}
 		}
+	}()
+
+	// Fixed-size worker pool bounds goroutines and OS threads under burst load.
+	tasksCh := make(chan CheckTask, concurrency*2)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for task := range tasksCh {
+				w.processTask(task)
+			}
+		}()
+	}
+	defer func() {
+		close(tasksCh)
+		wg.Wait()
 	}()
 
 	for {
@@ -143,11 +224,17 @@ func (w *Worker) Start(ctx context.Context) {
 
 			var task CheckTask
 			if err := json.Unmarshal([]byte(res[1]), &task); err != nil {
+				w.metrics.errors.Add(1)
 				log.Printf("Error unmarshaling task: %v", err)
 				continue
 			}
 
-			go w.processTask(task)
+			select {
+			case tasksCh <- task:
+			case <-ctx.Done():
+				log.Println("Worker shutting down...")
+				return
+			}
 		}
 	}
 }
@@ -228,23 +315,17 @@ func (w *Worker) processTask(task CheckTask) {
 		last, seen := w.lastExecuted[task.ConfigurationID]
 		if seen && executedAt.Sub(last) < minInterval {
 			w.lastExecMu.Unlock()
-			log.Printf("Rate limiting config %d: last check %v ago, interval %v — skipping",
-				task.ConfigurationID, executedAt.Sub(last).Round(time.Millisecond), minInterval)
+			w.metrics.skipped.Add(1)
 			return
 		}
 		w.lastExecuted[task.ConfigurationID] = executedAt
 		w.lastExecMu.Unlock()
 	}
 
-	log.Printf("Processing [%s] check for Site: %s", task.Type, task.URL)
-
 	var scheduledAt *time.Time
 	if task.ScheduledAt != "" {
 		if t, err := time.Parse(time.RFC3339, task.ScheduledAt); err == nil {
 			scheduledAt = &t
-			if lag := executedAt.Sub(t); lag > 0 {
-				log.Printf("Task [%s] lag: %v", task.ID, lag.Round(time.Millisecond))
-			}
 		}
 	}
 
@@ -267,16 +348,10 @@ func (w *Worker) runCheckWithRetry(task CheckTask, scheduledAt *time.Time) Check
 		result = w.runCheck(task, scheduledAt)
 
 		if result.Status != "down" {
-			if attempt > 1 {
-				log.Printf("Config %d [%s] recovered on attempt %d/%d (status: %s)",
-					task.ConfigurationID, task.Type, attempt, maxAttempts, result.Status)
-			}
 			return result
 		}
 
 		if attempt < maxAttempts {
-			log.Printf("Config %d [%s] down on attempt %d/%d (err: %s), retrying in %v",
-				task.ConfigurationID, task.Type, attempt, maxAttempts, result.ErrorMessage, retryDelay)
 			time.Sleep(retryDelay)
 		}
 	}
@@ -318,7 +393,7 @@ func (w *Worker) runCheck(task CheckTask, scheduledAt *time.Time) CheckResult {
 
 func (w *Worker) checkHTTP(task *CheckTask, result *CheckResult) {
 	start := time.Now()
-	client := http.Client{Timeout: 10 * time.Second}
+	client := w.httpClient()
 
 	var remoteIP string
 	trace := &httptrace.ClientTrace{
@@ -352,6 +427,7 @@ func (w *Worker) checkHTTP(task *CheckTask, result *CheckResult) {
 		return
 	}
 	defer func(Body io.ReadCloser) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(Body, 4096))
 		err := Body.Close()
 		if err != nil {
 			log.Printf("Error closing response body: %v", err)
@@ -515,6 +591,7 @@ func extractHost(rawURL string) string {
 func (w *Worker) reportResult(result CheckResult) {
 	payload, err := json.Marshal(result)
 	if err != nil {
+		w.metrics.errors.Add(1)
 		log.Printf("Error marshaling result: %v", err)
 		return
 	}
@@ -524,11 +601,20 @@ func (w *Worker) reportResult(result CheckResult) {
 
 	err = w.redis.LPush(ctx, w.cfg.Redis.ResultsChannel, payload).Err()
 	if err != nil {
+		w.metrics.errors.Add(1)
 		log.Printf("Error reporting result to Redis queue [%s]: %v", w.cfg.Redis.ResultsChannel, err)
 		return
 	}
 
-	log.Printf("Successfully reported result to Redis queue [%s] for Config ID: %d (Status: %s)", w.cfg.Redis.ResultsChannel, result.ConfigurationID, result.Status)
+	w.metrics.processed.Add(1)
+	switch result.Status {
+	case "up":
+		w.metrics.up.Add(1)
+	case "slow":
+		w.metrics.slow.Add(1)
+	case "down":
+		w.metrics.down.Add(1)
+	}
 }
 
 func (w *Worker) sendHeartbeat(ctx context.Context) {
