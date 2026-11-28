@@ -67,6 +67,8 @@ type Worker struct {
 	geo            *service.GeoIPService
 	ssl            *service.SSLService
 	pingRunner     PingRunner
+	dnsOnce        sync.Once
+	directDNS      *directDNSResolver
 	httpClientOnce sync.Once
 	sharedHTTP     *http.Client
 	lastExecuted   map[uint]time.Time
@@ -94,12 +96,20 @@ func NewWorker(cfg *config.Config) *Worker {
 	return w
 }
 
+func (w *Worker) dns() *directDNSResolver {
+	w.dnsOnce.Do(func() {
+		w.directDNS = newDirectDNSResolver()
+	})
+	return w.directDNS
+}
+
 func (w *Worker) httpClient() *http.Client {
 	w.httpClientOnce.Do(func() {
 		w.sharedHTTP = &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
 				Proxy:               http.ProxyFromEnvironment,
+				DialContext:         w.dns().dialContext,
 				MaxIdleConns:        200,
 				MaxIdleConnsPerHost: 10,
 				IdleConnTimeout:     30 * time.Second,
@@ -471,14 +481,14 @@ func (w *Worker) checkSSL(task *CheckTask, result *CheckResult) {
 	}
 	result.Metadata = md
 
-	if ips, err := net.LookupIP(extractHost(task.URL)); err == nil && len(ips) > 0 {
+	if ips, err := w.dns().lookupIPv4Cached(context.Background(), extractHost(task.URL)); err == nil && len(ips) > 0 {
 		w.enrichWithGeo(result, ips[0].String())
 	}
 }
 
 func (w *Worker) checkDNS(task *CheckTask, result *CheckResult) {
 	start := time.Now()
-	ips, err := net.LookupIP(extractHost(task.URL))
+	ips, err := w.dns().lookupIPv4(context.Background(), extractHost(task.URL))
 	ms := time.Since(start).Milliseconds()
 	result.ResponseTimeMS = &ms
 
@@ -519,7 +529,9 @@ func (w *Worker) checkPort(task *CheckTask, result *CheckResult) {
 	host := extractHost(task.URL)
 
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, portStr), 5*time.Second)
+	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := w.dns().dialContext(dialCtx, "tcp4", net.JoinHostPort(host, portStr))
 	ms := time.Since(start).Milliseconds()
 	result.ResponseTimeMS = &ms
 
@@ -545,7 +557,7 @@ func (w *Worker) checkPort(task *CheckTask, result *CheckResult) {
 func (w *Worker) checkPing(task *CheckTask, result *CheckResult) {
 	host := extractHost(task.URL)
 
-	if ips, err := net.LookupIP(host); err == nil && len(ips) > 0 {
+	if ips, err := w.dns().lookupIPv4Cached(context.Background(), host); err == nil && len(ips) > 0 {
 		w.enrichWithGeo(result, ips[0].String())
 	}
 
